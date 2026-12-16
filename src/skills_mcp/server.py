@@ -23,12 +23,14 @@ from .skills import (
     cap_diff,
     check_resource_size,
     check_skill_md_size,
+    check_text,
     decode_text,
     parse_skill_md,
     render_skill_md,
     validate_description,
     validate_name,
     validate_resource_path,
+    validate_round_trip,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,8 +67,8 @@ def create_server(
     store = store if store is not None else GitStore(settings, tenants)
     server = MCPServer(name="skills", instructions=INSTRUCTIONS)
 
-    def tenant_of(ctx: Context) -> Tenant:
-        return resolve_tenant(ctx.headers, verifier, tenants_by_id)
+    async def tenant_of(ctx: Context) -> Tenant:
+        return await resolve_tenant(ctx.headers, verifier, tenants_by_id)
 
     @server.tool(
         name="list_skills",
@@ -76,7 +78,7 @@ def create_server(
     )
     async def list_skills(ctx: Context) -> dict[str, object]:
         """Return every skill's front matter summary plus the current repo commit."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             async with store.lock(tenant):
                 await store.sync(tenant)
@@ -103,7 +105,7 @@ def create_server(
     )
     async def get_skill(name: str, ctx: Context) -> dict[str, object]:
         """Return the skill's metadata, full content, resource list and commit."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             validate_name(name)
             async with store.lock(tenant):
@@ -134,7 +136,7 @@ def create_server(
     )
     async def read_skill_resource(name: str, path: str, ctx: Context) -> dict[str, object]:
         """Return the resource's text content and the current commit."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             validate_name(name)
             rel = validate_resource_path(path)
@@ -168,10 +170,11 @@ def create_server(
         rationale: str = "",
     ) -> dict[str, object]:
         """Return the skill name, new version and the pushed commit SHA."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             validate_name(name)
             validate_description(description)
+            check_text(content, "content")
             async with store.lock(tenant):
                 await store.sync(tenant, force=True)
                 skill_md = f"{name}/SKILL.md"
@@ -188,6 +191,7 @@ def create_server(
                 version += 1
                 new_text = render_skill_md(name, description, version, content)
                 check_skill_md_size(new_text)
+                validate_round_trip(name, description, version, content, new_text)
                 summary = rationale.strip() or ("create skill" if existing is None else "update skill")
                 message = f"write_skill: {name} — {summary}"
                 commit = await store.commit_changes(tenant, {skill_md: new_text}, message, pathspec=name)
@@ -209,10 +213,11 @@ def create_server(
         rationale: str = "",
     ) -> dict[str, object]:
         """Return the skill name, resource path and the pushed commit SHA."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             validate_name(name)
             rel = validate_resource_path(path)
+            check_text(content, f"resource {rel}")
             check_resource_size(content)
             async with store.lock(tenant):
                 await store.sync(tenant, force=True)
@@ -234,7 +239,7 @@ def create_server(
     )
     async def delete_skill(name: str, ctx: Context, rationale: str = "") -> dict[str, object]:
         """Return the skill name and the pushed commit SHA."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             validate_name(name)
             async with store.lock(tenant):
@@ -257,7 +262,7 @@ def create_server(
     )
     async def list_skill_versions(name: str, ctx: Context, limit: int = 20) -> dict[str, object]:
         """Return up to limit history entries for the skill directory."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             validate_name(name)
             if not 1 <= limit <= 1000:
@@ -279,7 +284,7 @@ def create_server(
     )
     async def get_skill_version(name: str, version: str, ctx: Context) -> dict[str, object]:
         """Return the skill content and resources as of the given commit."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             validate_name(name)
             async with store.lock(tenant):
@@ -307,13 +312,19 @@ def create_server(
         name: str, from_version: str, ctx: Context, to_version: str = "HEAD"
     ) -> dict[str, object]:
         """Return the capped unified diff restricted to the skill directory."""
-        tenant = tenant_of(ctx)
+        tenant = await tenant_of(ctx)
         try:
             validate_name(name)
             async with store.lock(tenant):
                 await store.sync(tenant)
                 from_sha = await store.resolve_commit(tenant, from_version)
-                to_sha = await store.resolve_commit(tenant, to_version)
+                if to_version == "HEAD":
+                    head = await store.head_sha(tenant)
+                    if head is None:
+                        raise SkillError("repository has no commits")
+                    to_sha = head
+                else:
+                    to_sha = await store.resolve_commit(tenant, to_version)
                 raw = await store.diff(tenant, from_sha, to_sha, name)
                 return {"name": name, "from": from_sha, "to": to_sha, "diff": cap_diff(raw)}
         except (SkillError, GitStoreError) as exc:

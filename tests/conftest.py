@@ -31,7 +31,12 @@ class LocalVerifier:
 
     def verify(self, token: str) -> dict:
         return jwt.decode(
-            token, self._public, algorithms=["RS256"], audience=self._audience, issuer=self._issuer
+            token,
+            self._public,
+            algorithms=["RS256"],
+            audience=self._audience,
+            issuer=self._issuer,
+            options={"require": ["exp", "azp"]},
         )
 
 
@@ -125,7 +130,10 @@ def external_commit(tmp_path):
         for rel, content in files.items():
             path = clone / rel
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content, encoding="utf-8")
         _git(clone, "add", "-A")
         _git(
             clone,

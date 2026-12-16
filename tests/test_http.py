@@ -7,6 +7,8 @@ asyncio.run before the TestClient serves requests in its own event loop.
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +16,7 @@ from starlette.testclient import TestClient
 
 from skills_mcp.gitstore import GitStore
 from skills_mcp.server import create_app
+from skills_mcp.skills import render_skill_md
 
 EXPECTED_TOOLS = {
     "list_skills",
@@ -211,3 +214,145 @@ def test_two_tenant_isolation_over_http(settings, make_bare, make_tenant, verifi
         assert _call(ns_b, "get_skill", {"name": "private-a"})["isError"]
         listed_a = _ok(_call(ns_a, "list_skills", {}))
         assert [s["name"] for s in listed_a["skills"]] == ["private-a"]
+
+
+def test_cross_tenant_history_and_writes_refused(settings, make_bare, make_tenant, verifier, mint):
+    ta = make_tenant("agent-a", make_bare("a"))
+    tb = make_tenant("agent-b", make_bare("b"))
+    store = GitStore(settings, [ta, tb])
+    asyncio.run(store.initialize_all())
+    app = create_app(settings, [ta, tb], verifier=verifier, store=store)
+    token_a = mint(azp="agent-a")
+    token_b = mint(azp="agent-b")
+    with TestClient(app) as client:
+        ns_a = SimpleNamespace(client=client, token=token_a)
+        ns_b = SimpleNamespace(client=client, token=token_b)
+        wrote = _ok(_call(ns_a, "write_skill", {"name": "private-a", "description": "a", "content": "a"}))
+        sha_a = wrote["commit"]
+        _ok(_call(ns_b, "write_skill", {"name": "private-b", "description": "b", "content": "b"}))
+
+        # B cannot read A's history even holding a valid SHA from A's repo.
+        assert _call(ns_b, "get_skill_version", {"name": "private-b", "version": sha_a})["isError"]
+        assert _call(ns_b, "get_skill_version", {"name": "private-a", "version": sha_a})["isError"]
+        assert _call(ns_b, "get_skill_version", {"name": "private-b", "version": sha_a[:8]})["isError"]
+        assert _call(ns_b, "diff_skill", {"name": "private-b", "from_version": sha_a})["isError"]
+
+        # B cannot write resources into or delete A's skill.
+        assert _call(ns_b, "write_skill_resource", {"name": "private-a", "path": "x.md", "content": "x"})[
+            "isError"
+        ]
+        assert _call(ns_b, "delete_skill", {"name": "private-a"})["isError"]
+
+        # A is unaffected.
+        assert _ok(_call(ns_a, "get_skill", {"name": "private-a"}))["version"] == 1
+        assert (
+            _ok(_call(ns_a, "get_skill_version", {"name": "private-a", "version": sha_a}))["commit"] == sha_a
+        )
+
+
+def test_same_skill_conflict_read_remote_then_rewrite(mcp, external_commit):
+    _ok(_call(mcp, "write_skill", {"name": "demo", "description": "d", "content": "v1"}))
+    store = mcp.store
+    orig = store._push_with_retry
+    state = {"done": False}
+
+    async def wrapped(tenant, *args, **kwargs):
+        if not state["done"]:
+            state["done"] = True
+            external_commit(
+                mcp.bare,
+                "human",
+                {"demo/SKILL.md": render_skill_md("demo", "d", 2, "EXTERNAL\n")},
+                "human: v2",
+            )
+        return await orig(tenant, *args, **kwargs)
+
+    store._push_with_retry = wrapped
+    result = _call(mcp, "write_skill", {"name": "demo", "description": "d", "content": "OURS"})
+    assert result["isError"]
+    assert "same skill" in result["content"][0]["text"].lower()
+    store._push_with_retry = orig
+
+    # Immediate read (inside the debounce window) sees the remote state, not the failed write.
+    got = _ok(_call(mcp, "get_skill", {"name": "demo"}))
+    assert "EXTERNAL" in got["content"] and "OURS" not in got["content"]
+    assert got["version"] == 2
+
+    # A second write succeeds cleanly from the remote version.
+    third = _ok(
+        _call(mcp, "write_skill", {"name": "demo", "description": "d", "content": "v3", "rationale": "retry"})
+    )
+    assert third["version"] == 3
+
+
+def test_yaml_dash_description_round_trips(mcp):
+    description = "line1\n---\nline2"
+    _ok(_call(mcp, "write_skill", {"name": "demo", "description": description, "content": "body"}))
+    got = _ok(_call(mcp, "get_skill", {"name": "demo"}))
+    assert got["description"] == description
+    listed = _ok(_call(mcp, "list_skills", {}))
+    assert listed["skills"][0]["description"] == description
+
+
+def test_nul_and_binary_writes_rejected(mcp):
+    assert _call(mcp, "write_skill", {"name": "demo", "description": "d", "content": "a\x00b"})["isError"]
+    assert _call(mcp, "write_skill", {"name": "demo", "description": "d\x00", "content": "x"})["isError"]
+    _ok(_call(mcp, "write_skill", {"name": "demo", "description": "d", "content": "ok"}))
+    assert _call(mcp, "write_skill_resource", {"name": "demo", "path": "r.md", "content": "a\x00b"})[
+        "isError"
+    ]
+    # Rejected writes left the repository untouched.
+    got = _ok(_call(mcp, "get_skill", {"name": "demo"}))
+    assert got["version"] == 1
+    assert got["resources"] == []
+    assert got["content"].endswith("ok")
+
+
+def test_binary_resource_read_refused(mcp, external_commit):
+    _ok(_call(mcp, "write_skill", {"name": "demo", "description": "d", "content": "body"}))
+    external_commit(mcp.bare, "human", {"demo/bin.dat": b"\xff\xfe\x00binary"}, "human: binary")
+    result = _call(mcp, "read_skill_resource", {"name": "demo", "path": "bin.dat"})
+    assert result["isError"]
+
+
+def test_tracked_symlinks_over_http(mcp, tmp_path):
+    _ok(_call(mcp, "write_skill", {"name": "demo", "description": "d", "content": "body"}))
+    clone = tmp_path / "human"
+    subprocess.run(["git", "clone", mcp.bare.as_uri(), str(clone)], check=True, capture_output=True)
+    os.symlink("demo", clone / "linkskill")
+    os.symlink("../outside.txt", clone / "demo" / "link.md")
+    subprocess.run(["git", "-C", str(clone), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone),
+            "-c",
+            "user.name=h",
+            "-c",
+            "user.email=h@h",
+            "commit",
+            "-m",
+            "human: symlinks",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "-C", str(clone), "push"], check=True, capture_output=True)
+
+    listed = _ok(_call(mcp, "list_skills", {}))
+    assert [s["name"] for s in listed["skills"]] == ["demo"]
+    assert _call(mcp, "get_skill", {"name": "linkskill"})["isError"]
+    assert _call(mcp, "read_skill_resource", {"name": "demo", "path": "link.md"})["isError"]
+    got = _ok(_call(mcp, "get_skill", {"name": "demo"}))
+    assert "link.md" not in got["resources"]
+
+
+def test_version_params_must_be_shas(mcp):
+    first = _ok(_call(mcp, "write_skill", {"name": "demo", "description": "d", "content": "v1"}))
+    assert _call(mcp, "get_skill_version", {"name": "demo", "version": "HEAD"})["isError"]
+    assert _call(mcp, "get_skill_version", {"name": "demo", "version": "main"})["isError"]
+    assert _call(mcp, "diff_skill", {"name": "demo", "from_version": "HEAD"})["isError"]
+    # Only diff_skill's to_version may be HEAD (the default).
+    diff = _ok(_call(mcp, "diff_skill", {"name": "demo", "from_version": first["commit"]}))
+    assert diff["to"] == first["commit"]

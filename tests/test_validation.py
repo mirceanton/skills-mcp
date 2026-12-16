@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from skills_mcp.skills import (
+    DIFF_TRUNCATION_MARKER,
     MAX_DESCRIPTION_CHARS,
     MAX_DIFF_BYTES,
     MAX_RESOURCE_BYTES,
@@ -15,12 +16,15 @@ from skills_mcp.skills import (
     cap_diff,
     check_resource_size,
     check_skill_md_size,
+    check_text,
     decode_text,
     parse_skill_md,
     render_skill_md,
     validate_description,
     validate_name,
     validate_resource_path,
+    validate_round_trip,
+    validate_version,
 )
 
 
@@ -185,3 +189,71 @@ def test_shipped_seed_is_valid():
         assert validate_description(meta["description"])
         assert body.strip()
         check_skill_md_size(text)
+
+
+def test_name_with_trailing_newline_rejected():
+    with pytest.raises(SkillError):
+        validate_name("abc\n")
+
+
+def test_indented_opening_delimiter_rejected():
+    with pytest.raises(SkillError):
+        parse_skill_md(" ---\nname: x\ndescription: d\nversion: 1\n---\nbody", skill="s")
+
+
+def test_indented_closing_delimiter_rejected():
+    with pytest.raises(SkillError):
+        parse_skill_md("---\nname: x\ndescription: d\nversion: 1\n  ---\nbody", skill="s")
+
+
+def test_resource_path_nul_rejected():
+    with pytest.raises(SkillError):
+        validate_resource_path("a\x00b.md")
+
+
+def test_cap_diff_marker_included_in_cap():
+    big = "x" * (MAX_DIFF_BYTES * 2)
+    capped = cap_diff(big)
+    assert len(capped.encode("utf-8")) <= MAX_DIFF_BYTES
+    assert capped.endswith(DIFF_TRUNCATION_MARKER)
+
+
+@pytest.mark.parametrize("version", ["abcdef12", "ABCD", "a" * 40, "1234"])
+def test_validate_version_valid(version):
+    assert validate_version(version) == version
+
+
+@pytest.mark.parametrize("version", ["HEAD", "", "abc", "a" * 41, "xyz123", "abc\n", "main", "deadbeef-"])
+def test_validate_version_invalid(version):
+    with pytest.raises(SkillError):
+        validate_version(version)
+
+
+def test_check_text_rejects_nul_and_surrogates():
+    with pytest.raises(SkillError):
+        check_text("a\x00b", "content")
+    with pytest.raises(SkillError):
+        check_text("a\ud800b", "content")
+    check_text("héllo ☃", "content")
+
+
+def test_description_nul_rejected():
+    with pytest.raises(SkillError):
+        validate_description("d\x00")
+
+
+def test_round_trip_dash_description():
+    description = "line1\n---\nline2"
+    text = render_skill_md("s", description, 1, "body")
+    validate_round_trip("s", description, 1, "body", text)
+    meta, body = parse_skill_md(text, skill="s")
+    assert meta["description"] == description
+    assert body == "body"
+
+
+def test_round_trip_rejects_mismatch():
+    text = render_skill_md("s", "d", 1, "body")
+    with pytest.raises(SkillError):
+        validate_round_trip("s", "different", 1, "body", text)
+    with pytest.raises(SkillError):
+        validate_round_trip("s", "d", 2, "body", text)
