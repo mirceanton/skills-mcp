@@ -24,7 +24,7 @@ The full commit SHA is the version id. Commit messages are `<tool>: <skill> — 
 
 One directory per skill at the repo root: `<name>/SKILL.md` plus optional resource files (nested relative paths allowed). `SKILL.md` is YAML front matter (`name`, `description`, integer `version`) followed by a markdown body. The **server** writes/updates the front matter; `write_skill` takes only the body.
 
-Validation: `name` matches `^[a-z0-9][a-z0-9-]{0,63}$`; resource paths are relative, confined to the skill dir, no `..`, no absolute paths, no escaping symlinks. Size caps: `SKILL.md` ≤ 64 KiB, a resource ≤ 256 KiB, `description` ≤ 1024 chars, diff output ≤ 64 KiB (truncated with a marker).
+Validation: `name` matches `^[a-z0-9][a-z0-9-]{0,63}$` (fullmatch); resource paths are relative, confined to the skill dir, no `..`, no absolute paths, no NULs, no escaping symlinks. Writes apply the same text/binary rules as reads, and rendered front matter must round-trip exactly. Size caps: `SKILL.md` ≤ 64 KiB, a resource ≤ 256 KiB, `description` ≤ 1024 chars, diff output ≤ 64 KiB **including** the truncation marker. Version parameters are hex commit SHAs (4–40 chars); only `diff_skill`'s `to_version` may be `HEAD`.
 
 ## Configuration
 
@@ -40,7 +40,7 @@ Validation: `name` matches `^[a-z0-9][a-z0-9-]{0,63}$`; resource paths are relat
 | `PORT` | `8080` | HTTP port. |
 | `LOG_LEVEL` | `INFO` | Logging verbosity. |
 
-Tenant registry (a non-empty list; unique `client_id`, `https` `repo_url`, absolute `token_file`, `ref` defaults to `main`):
+Tenant registry (a non-empty list; `client_id` matches `^[a-z0-9][a-z0-9-]{0,63}$` so it is a safe single path component; `https` `repo_url` without embedded credentials, unique per canonical repo identity — host case, trailing `/` and `.git` are normalized; absolute `token_file`; `ref` defaults to `main`):
 
 ```json
 [
@@ -55,11 +55,16 @@ Tenant registry (a non-empty list; unique `client_id`, `https` `repo_url`, absol
 
 The `token_file` is read **fresh on every git invocation** via a shell credential helper, so ESO-rotated short-lived tokens work automatically. The token never appears in argv, the remote URL, or `.git/config`.
 
+## Authentication
+
+Every tool call re-verifies the forwarded Bearer token: RS256 only, against the realm JWKS, checking `iss`, `aud`, and requiring `exp` and `azp`. The JWK set is cached for a bounded 300 s TTL (retired keys stop being trusted within that window); JWKS fetches use a 10 s timeout and run in a worker thread under a concurrency bound, so a cold or refreshing cache never blocks the event loop or other tenants. Verification failures return a generic error to the caller; diagnostics are logged server-side. The `azp` claim selects the tenant; unknown callers are refused without enumerating configured tenants.
+
 ## Git behaviour
 
-- **Startup:** clone every tenant. If the remote is empty and `seed/{client_id}/` exists, copy the seed in and make one initial commit (`seed: initial skills`). Seeding is idempotent — only when the repo has zero commits; existing content is never overwritten.
-- **Reads:** sync first (`fetch` + hard reset to `origin/<ref>`), debounced per tenant (skip if the last sync was < 5 s ago). The working clone is a cache.
-- **Writes:** per-tenant `asyncio.Lock`; sync → apply → add → commit → push. A rejected push is retried with `pull --rebase` (up to 3 attempts); a rebase conflict is aborted and reported as a human-edit conflict. Commit identity is `{client_id} via skills-mcp <{client_id}@skills-mcp.local>`.
+- **Startup:** clone every tenant (an existing clone is reused only if its `origin` URL matches the configured `repo_url`; otherwise it is rebuilt). Emptiness is decided by `git ls-remote`: zero advertised refs → seed from `seed/{client_id}/` with one initial commit (`seed: initial skills`); a rejected seed push adopts the concurrent winner, never overwrites it. A non-empty remote missing the configured `ref` is a startup error, not a fallback to another branch.
+- **Reads:** sync first (`fetch --prune` + hard reset to the exact `origin/<ref>` + clean), debounced per tenant (skip if the last sync was < 5 s ago). The working clone is a cache.
+- **Writes:** per-tenant `asyncio.Lock`; sync → apply → scoped add → commit → push, verifying the committed tree matches the intended change set. A non-fast-forward push is retried (up to 3 attempts) **only** when the remote change is disjoint from the written skill; a concurrent change to the same skill is reported as a conflict, never auto-merged. Auth/policy rejections are never retried. On any failure (including cancellation/timeout) the clone is restored to verified remote state before the lock is released, and the sync-fresh mark is set only after a successful publish. Git runs in its own process group so timeouts/cancellation kill transport children too. Commit identity is `{client_id} via skills-mcp <{client_id}@skills-mcp.local>`.
+- **History:** `get_skill_version`/`diff_skill` only serve commits that are ancestors of the published remote tip; historical resource listings filter symlink entries.
 
 ## Run
 
