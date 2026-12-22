@@ -5,7 +5,7 @@ description = "Git-backed, multi-tenant skills MCP server for kagent agents."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "mcp==2.3.0",
+    "mcp==2.4.0",
     "uvicorn>=0.58,<0.59",
     "PyJWT[crypto]>=2.10,<3",
     "PyYAML>=6.0",
